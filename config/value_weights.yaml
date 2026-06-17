@@ -1,0 +1,17 @@
+defaults:
+  alpha: 0.40   # estimated mutation kill rate
+  beta:  0.30   # test alignment
+  gamma: 0.20   # blast radius penalty
+  delta: 0.10   # dependency validity
+
+per_class:
+  security:
+    alpha: 0.30
+    beta:  0.25
+    gamma: 0.35   # penalise blast radius harder for security bugs
+    delta: 0.10
+  performance:
+    alpha: 0.20
+    beta:  0.40
+    gamma: 0.30
+    delta: 0.10
