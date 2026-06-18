@@ -29,6 +29,8 @@ class PipelineState(TypedDict):
     hitl3_required:          bool
     hitl3_survivors:         list
     rpb_results:             dict
+    pr_url:                  str | None
+    issue_url:               str | None
 
 
 NODE_PRECONDITIONS: dict[str, list[str]] = {

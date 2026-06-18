@@ -28,3 +28,5 @@ demo/buggy_bank_api/tests/test_witness_ps01.py
 demo/buggy_bank_api/tests/test_trivial*.py
 .ps01_patch.diff
 demo/buggy_bank_api/.ps01_patch.diff
+# Phase 5 artifacts
+demo/buggy_bank_api/tests/test_adversary_ps01.py

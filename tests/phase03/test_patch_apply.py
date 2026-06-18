@@ -32,22 +32,29 @@ def test_restore_checkpoint_reverts_change(fresh_repo, tmp_path):
 
 
 def test_apply_valid_patch(fresh_repo, tmp_path):
-    # Build a correct patch for the actual 2-line calculator.py
-    calc = (Path(fresh_repo) / "src" / "calculator.py").read_text()
+    # Read with utf-8-sig so BOM (if present) is stripped — matches what git apply sees.
+    calc_path = Path(fresh_repo) / "src" / "calculator.py"
+    calc = calc_path.read_text(encoding="utf-8-sig")
     lines = calc.splitlines()
-    n = len(lines)
+    # Include all file lines so hunk header counts are correct:
+    # old: 1 context + 1 removed + trailing context lines
+    # new: 1 context + 3 inserted + trailing context lines
+    trailing = "".join(f" {l}\n" for l in lines[2:])
+    old_count = 1 + 1 + len(lines[2:])
+    new_count = 1 + 3 + len(lines[2:])
     patch = (
         f"--- a/src/calculator.py\n"
         f"+++ b/src/calculator.py\n"
-        f"@@ -1,{n} +1,{n + 2} @@\n"
+        f"@@ -1,{old_count} +1,{new_count} @@\n"
         f" {lines[0]}\n"
         f"-{lines[1]}\n"
         f"+    if rate <= 0:\n"
         f"+        raise ValueError('Rate must be positive')\n"
         f"+{lines[1]}\n"
+        + trailing
     )
     apply_patch(fresh_repo, patch)
-    content = (Path(fresh_repo) / "src" / "calculator.py").read_text()
+    content = calc_path.read_text(encoding="utf-8-sig")
     assert "ValueError" in content
 
 

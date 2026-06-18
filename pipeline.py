@@ -255,25 +255,64 @@ def bounded_repair_loop_node(state: PipelineState) -> PipelineState:
     return state
 
 
-# ── Phase 5 stubs ─────────────────────────────────────────────────────────────
+# ── Phase 5 nodes ─────────────────────────────────────────────────────────────
 
 def adversary_node(state: PipelineState) -> PipelineState:
-    """A6 Adversary Agent stub. Implemented in Phase 5."""
+    """A6: Codestral-22b generates 7 adversarial attacks against the fix."""
+    if state.get("decision") == "ABSTAIN":
+        return state
+    from agents.adversary_agent import run_adversary_agent
+    return run_adversary_agent(state)
+
+
+def security_rescan_node(state: PipelineState) -> PipelineState:
+    """G7: bandit + semgrep on patched repo. Skipped if G6 (adversary) failed."""
+    if not state.get("gates", {}).get("adversary", {}).get("passed", False):
+        return state
+    from tools.security_rescan import run_security_rescan
+    original_finding = state["findings"][0] if state.get("findings") else {}
+    result = run_security_rescan(state["repo_url"], original_finding)
+    state["gates"]["security"] = result
+    return state
+
+
+def build_gate_node(state: PipelineState) -> PipelineState:
+    """G8: Full test suite in Docker. Skipped if G7 (security) failed."""
+    if not state.get("gates", {}).get("security", {}).get("passed", False):
+        return state
+    from tools.sandbox import run_full_suite_in_sandbox
+    result = run_full_suite_in_sandbox(state["repo_url"])
+    state["gates"]["build"] = {"passed": result.passed, "details": result.stdout[:500]}
     return state
 
 
 def pr_author_node(state: PipelineState) -> PipelineState:
-    """A8 PR Author stub. Implemented in Phase 5."""
+    """A8: DeepSeek-Coder-V2 writes PR body and opens GitHub PR."""
+    from agents.pr_author import run_pr_author
+    from agents.experience_writer import write_experience
+    state = run_pr_author(state)
+    state = write_experience(state)
     return state
 
 
 def human_approval_node(state: PipelineState) -> PipelineState:
-    """HITL Point 1 — fires for HIGH risk."""
+    """HITL Point 1 — assembles evidence chain for HIGH risk review."""
+    from tools.evidence_chain import assemble_evidence_chain
+    state["evidence_chain"] = assemble_evidence_chain(state)
+    # Real interrupt would pause here via interrupt_before=["human_approval"] in compile.
+    # Demo: pass-through — HITL wired fully in Phase 6.
     return state
 
 
 def human_abstention_node(state: PipelineState) -> PipelineState:
-    """HITL Point 2 — fires on controlled abstention."""
+    """HITL Point 2 — files diagnostic issue and writes experience on abstention."""
+    from tools.evidence_chain import assemble_evidence_chain
+    from agents.pr_author import run_pr_author
+    from agents.experience_writer import write_experience
+    state["decision"] = "ABSTAIN"
+    state["evidence_chain"] = assemble_evidence_chain(state)
+    state = run_pr_author(state)
+    state = write_experience(state)
     return state
 
 
@@ -301,7 +340,23 @@ def route_after_repair(state: PipelineState) -> str:
     return "adversary"
 
 
-def route_after_decision_gate(state: PipelineState) -> str:
+def decision_gate_router(state: PipelineState) -> str:
+    """Full Phase 5 router — checks G6/G7/G8, retries if any fail."""
+    gates = state.get("gates", {})
+    backtrack_count = state.get("backtrack_count", 0)
+    retry_count = state.get("retry_count", 0)
+
+    phase5_gates = ["adversary", "security", "build"]
+    all_pass = all(gates.get(g, {}).get("passed", False) for g in phase5_gates)
+
+    if not all_pass:
+        if backtrack_count < 9 and retry_count < 3:
+            return "fix_agent"
+        return "human_abstention"
+
+    if state.get("risk_level") == "HIGH":
+        return "human_approval"
+
     return "pr_author"
 
 
@@ -316,6 +371,8 @@ def build_graph() -> StateGraph:
     graph.add_node("fix_agent",        fix_agent_node)
     graph.add_node("selector",         bounded_repair_loop_node)
     graph.add_node("adversary",        adversary_node)
+    graph.add_node("security_rescan",  security_rescan_node)
+    graph.add_node("build_gate",       build_gate_node)
     graph.add_node("pr_author",        pr_author_node)
     graph.add_node("human_approval",   human_approval_node)
     graph.add_node("human_abstention", human_abstention_node)
@@ -340,10 +397,15 @@ def build_graph() -> StateGraph:
         "mutap_review":     "mutap_review",
     })
 
-    graph.add_conditional_edges("adversary", route_after_decision_gate, {
+    # Phase 5: adversary → security_rescan → build_gate → decision_gate_router
+    graph.add_edge("adversary",       "security_rescan")
+    graph.add_edge("security_rescan", "build_gate")
+
+    graph.add_conditional_edges("build_gate", decision_gate_router, {
         "pr_author":        "pr_author",
         "human_approval":   "human_approval",
         "human_abstention": "human_abstention",
+        "fix_agent":        "fix_agent",
     })
 
     graph.add_edge("human_approval",   "pr_author")
@@ -385,6 +447,8 @@ def run_pipeline(
         "hitl3_required":          False,
         "hitl3_survivors":         [],
         "rpb_results":             {},
+        "pr_url":                  None,
+        "issue_url":               None,
     }
     graph = build_graph()
     checkpointer = MemorySaver()

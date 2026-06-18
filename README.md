@@ -8,10 +8,10 @@ An autonomous multi-agent pipeline that ingests a code repository, builds a know
 |-------|-------------|--------|
 | 1 | Project scaffold, state schema, LangGraph skeleton | ✅ Complete |
 | 2 | Repo ingestion, static analysis, LLM reasoning | ✅ Complete — 22.8s wall time |
-| 3 | Core repair loop: witness test → fix → sandbox validation | ✅ Complete — 24/24 tests pass |
-| 4 | Mutation testing, HITL approval | 🔲 Stub |
-| 5 | Adversary agent (7-attack red-team) | 🔲 Stub |
-| 6 | PR author, evidence chain, auto-PR | 🔲 Stub |
+| 3 | Core repair loop: witness test → fix → sandbox validation | ✅ Complete — 24/24 tests |
+| 4 | MuTAP G4 mutation gate, bounded repair loop, RPB scanner | ✅ Complete — 22/22 tests |
+| 5 | Adversary agent (G6), security rescan (G7), build gate (G8), PR author, experience writer | ✅ Complete — 15/15 tests |
+| 6 | Streamlit UI, HITL real interrupts, Phase 6 analytics | 🔲 Stub |
 
 ## What it does
 
@@ -23,9 +23,14 @@ Given a repository path, the system runs a full bug-to-fix pipeline:
 4. **Investigates the top bug** (bug_investigator): ChromaDB retrieval of past repairs → LLM causal chain, blast radius, risk classification
 5. **Generates a witness test** (witness_test_agent / Codestral-22b): writes a pytest that goes RED on the buggy code, GREEN on a good commit — up to 3 regeneration rounds
 6. **Generates fix candidates** (fix_agent / DeepSeek-Coder-V2): 3 strategies (defensive, input_validation, contract_enforcement), each ranked by `estimated_kill_rate × test_alignment / blast_radius_norm`
-7. **Selector + repair loop**: applies each candidate patch into a Docker sandbox (`--network none`, `--memory 512m`), runs G2 (witness GREEN) + G3 (full regression) + G5 (no hallucinated imports); restores checkpoint on any failure; promotes the first passing candidate
+7. **Selector + repair loop**: applies each candidate patch into a Docker sandbox (`--network none`, `--memory 512m`), runs G2 (witness GREEN) + G3 (full regression) + G4 (MuTAP kill rate ≥80%) + G5 (no hallucinated imports); restores checkpoint on any failure
+8. **Adversary agent (A6 / Codestral-22b)**: generates 7 adversarial pytest attacks per bug type; all must fail for G6 to pass
+9. **Security rescan (G7)**: bandit + semgrep — confirms original vulnerability signature gone, no new findings
+10. **Build gate (G8)**: full test suite in Docker as final verification
+11. **PR Author (A8 / DeepSeek-Coder-V2)**: writes 9-section PR body with full evidence chain; opens GitHub PR or files diagnostic issue
+12. **Experience Writer**: writes the complete trajectory to ChromaDB (episodic + semantic + pattern layers) for future retrieval
 
-The pipeline outputs `state["decision"]`: `"PR"` (low-risk fix), `"ISSUE"` (high-risk, needs review), or `"ABSTAIN"` (no candidate passed all gates).
+The pipeline outputs `state["decision"]`: `"PR"` (low-risk fix cleared all 8 gates → PR opened), `"ISSUE"` (high-risk fix, human review → PR after approval), or `"ABSTAIN"` (no candidate passed all gates → diagnostic issue filed).
 
 ## Demo repo
 

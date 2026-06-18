@@ -74,12 +74,14 @@ def test_actual_kill_rate_populated(pipeline_result):
     assert "actual_kill_rate" in patch
 
 
-@pytest.mark.skip(reason="Unskip in Phase 5")
 def test_experience_bank_wrote(pipeline_result):
     assert pipeline_result["experience_written"] is True
 
 
-@pytest.mark.skip(reason="Unskip in Phase 5")
 def test_adversary_ran(pipeline_result):
     assert pipeline_result["gates"].get("adversary") is not None
     assert pipeline_result["adversary_results"]["attacks_executed"] == 7
+
+
+def test_pr_url_or_issue_url_set(pipeline_result):
+    assert pipeline_result.get("pr_url") or pipeline_result.get("issue_url")
