@@ -18,3 +18,9 @@ build/
 htmlcov/
 node_modules/
 .DS_Store
+# Phase 3 artifacts
+tests/test_witness_ps01.py
+demo/buggy_bank_api/tests/test_witness_ps01.py
+demo/buggy_bank_api/tests/test_trivial*.py
+.ps01_patch.diff
+demo/buggy_bank_api/.ps01_patch.diff

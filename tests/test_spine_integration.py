@@ -41,28 +41,24 @@ def test_chromadb_retrieval_worked(pipeline_result):
     assert len(pipeline_result["retrieved_experiences"]) > 0
 
 
-@pytest.mark.skip(reason="Unskip in Phase 3")
 def test_pipeline_completes(pipeline_result):
     assert pipeline_result["decision"] in ("PR", "ISSUE", "ABSTAIN")
 
 
-@pytest.mark.skip(reason="Unskip in Phase 3")
 def test_test_validity_gate_ran(pipeline_result):
-    assert pipeline_result["gates"].get("test_validity") is not None
+    wt = pipeline_result["witness_test"]
+    assert wt.get("red_on_buggy") is not None
 
 
-@pytest.mark.skip(reason="Unskip in Phase 3")
 def test_witness_test_generated(pipeline_result):
     assert pipeline_result["witness_test"] is not None
     assert pipeline_result["witness_test"].get("test_code")
 
 
-@pytest.mark.skip(reason="Unskip in Phase 3")
 def test_regression_gate_ran(pipeline_result):
     assert pipeline_result["gates"].get("regression") is not None
 
 
-@pytest.mark.skip(reason="Unskip in Phase 3")
 def test_no_state_contract_errors(pipeline_result):
     assert not pipeline_result.get("state_contract_errors")
 

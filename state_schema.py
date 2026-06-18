@@ -41,7 +41,9 @@ NODE_PRECONDITIONS: dict[str, list[str]] = {
 
 def validate_state_preconditions(state: dict, at_node: str) -> None:
     required = NODE_PRECONDITIONS.get(at_node, [])
-    missing  = [k for k in required if not state.get(k)]
+    # Use `is None` not truthiness: empty list/dict means upstream ran and found nothing,
+    # which is valid. None means the upstream node never ran.
+    missing = [k for k in required if state.get(k) is None]
     if missing:
         raise StateContractError(
             f"[{at_node}] received incomplete state. Missing: {missing}"

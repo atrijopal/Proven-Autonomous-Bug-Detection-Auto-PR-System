@@ -1,17 +1,31 @@
 # Proven Autonomous Bug Detection & Auto-PR System
 
-An autonomous multi-agent pipeline that ingests a code repository, builds a knowledge graph, detects bugs and CVEs via static analysis, reasons about root causes using an LLM, and (in later phases) generates witness tests, patches, and pull requests — end to end without human intervention.
+An autonomous multi-agent pipeline that ingests a code repository, builds a knowledge graph, detects bugs and CVEs via static analysis, generates a witness test to confirm the bug, patches the code, and validates the fix end-to-end — without human intervention.
 
-## What it does (Phase 2 — complete)
+## Phase status
 
-Given a repository path, the system:
+| Phase | Description | Status |
+|-------|-------------|--------|
+| 1 | Project scaffold, state schema, LangGraph skeleton | ✅ Complete |
+| 2 | Repo ingestion, static analysis, LLM reasoning | ✅ Complete — 22.8s wall time |
+| 3 | Core repair loop: witness test → fix → sandbox validation | ✅ Complete — 24/24 tests pass |
+| 4 | Mutation testing, HITL approval | 🔲 Stub |
+| 5 | Adversary agent (7-attack red-team) | 🔲 Stub |
+| 6 | PR author, evidence chain, auto-PR | 🔲 Stub |
 
-1. **Maps the codebase** (A1 — repo_mapper): builds a language/framework summary and a code knowledge graph using tree-sitter + networkx
-2. **Detects bugs** (A2 — static_analyzer): runs semgrep + bandit with custom rules, detects seeded bugs and ranks findings by severity
-3. **Audits dependencies** (dep_analyzer): runs pip-audit to surface known CVEs (e.g. CVE-2023-32681 in `requests==2.28.0`)
-4. **Investigates the top bug** (A3 — bug_investigator): retrieves similar past repairs from ChromaDB, then calls an LLM (NVIDIA NIM / llama-3.3-70b) to produce a causal chain, blast radius, and risk classification
+## What it does
 
-All three init agents run in parallel; A3 runs after. Phase 2 wall time on the demo repo: **22.8s** (budget: <90s).
+Given a repository path, the system runs a full bug-to-fix pipeline:
+
+1. **Maps the codebase** (repo_mapper): language/framework summary + code knowledge graph via tree-sitter + networkx
+2. **Detects bugs** (static_analyzer): semgrep + bandit with custom rules, ranks findings by severity
+3. **Audits dependencies** (dep_analyzer): pip-audit to surface known CVEs
+4. **Investigates the top bug** (bug_investigator): ChromaDB retrieval of past repairs → LLM causal chain, blast radius, risk classification
+5. **Generates a witness test** (witness_test_agent / Codestral-22b): writes a pytest that goes RED on the buggy code, GREEN on a good commit — up to 3 regeneration rounds
+6. **Generates fix candidates** (fix_agent / DeepSeek-Coder-V2): 3 strategies (defensive, input_validation, contract_enforcement), each ranked by `estimated_kill_rate × test_alignment / blast_radius_norm`
+7. **Selector + repair loop**: applies each candidate patch into a Docker sandbox (`--network none`, `--memory 512m`), runs G2 (witness GREEN) + G3 (full regression) + G5 (no hallucinated imports); restores checkpoint on any failure; promotes the first passing candidate
+
+The pipeline outputs `state["decision"]`: `"PR"` (low-risk fix), `"ISSUE"` (high-risk, needs review), or `"ABSTAIN"` (no candidate passed all gates).
 
 ## Demo repo
 
@@ -37,6 +51,11 @@ Seed ChromaDB with example past repairs:
 python scripts/seed_chromadb.py
 ```
 
+Build the sandbox Docker image (required for Phase 3):
+```bash
+docker build -t ps01-sandbox sandbox/
+```
+
 ## Run
 
 ```bash
@@ -46,38 +65,63 @@ python main.py
 Or directly:
 ```python
 from pipeline import run_pipeline
-state = run_pipeline(repo_path="demo/buggy_bank_api")
-print(state["risk_level"])        # HIGH
-print(state["findings"][:3])      # top 3 ranked findings
+state = run_pipeline(repo_path="demo/buggy_bank_api", target_bug_id="bug_1_division_by_zero")
+print(state["decision"])       # "PR" | "ISSUE" | "ABSTAIN"
+print(state["witness_test"])   # test code + gate results
+print(state["candidates"])     # ranked fix candidates
 ```
 
 ## Test
 
 ```bash
-pytest tests/phase02/ tests/test_spine_integration.py -v --timeout=60
-# 31 passed, 7 skipped (Phase 3-6 stubs), 0 failures
+# Phase 2 unit tests
+pytest tests/phase02/ -v --timeout=60
+
+# Phase 3 unit tests (Docker must be running for sandbox tests)
+pytest tests/phase03/ -v --timeout=60
+
+# Spine integration test (full pipeline on bug_1)
+pytest tests/test_spine_integration.py -v --timeout=300
 ```
+
+Phase 3 result: **24 passed, 0 failed** (includes 4 live Docker sandbox tests).
 
 ## Architecture
 
 ```
 run_pipeline()
-├── T0  input_sanitiser          (sync)
-├─┬─ parallel_init_node          (ThreadPoolExecutor, max_workers=3)
-│ ├── A1  repo_mapper            llama-3.1-8b-instruct + tree-sitter
-│ ├── A2  static_analyzer        semgrep + bandit (custom rules in .semgrep/)
-│ └──     dep_analyzer           pip-audit --no-deps --disable-pip
-└── A3  bug_investigator_node    ChromaDB retrieval → llama-3.3-70b-instruct
+├── T0  input_sanitiser               (sync)
+├─┬─ parallel_init_node               (ThreadPoolExecutor, max_workers=3)
+│ ├── A1  repo_mapper                 llama-3.1-8b-instruct + tree-sitter
+│ ├── A2  static_analyzer             semgrep + bandit (custom rules in .semgrep/)
+│ └──     dep_analyzer                pip-audit --no-deps --disable-pip
+├── A3  bug_investigator_node         ChromaDB retrieval → llama-3.3-70b-instruct
+│
+│   ── Phase 3 ──────────────────────────────────────────────────────────
+├── witness_test_node                 Codestral-22b, up to 3 rounds
+│   ├── G1a: witness RED on buggy
+│   └── G1b: witness GREEN on pre-bug commit (skips if no git history)
+├── fix_agent_node                    DeepSeek-Coder-V2, 3 strategies
+│   └── rank_candidates()            value_score = kill_rate × alignment / blast
+└── selector_and_repair_node          iterative loop over candidates
+    ├── snapshot_repo()               checkpoint before each apply_patch
+    ├── apply_patch()                 patch -p1 fallback → git apply
+    ├── G2: witness GREEN after fix   Docker sandbox, --network none
+    ├── G3: full regression suite     Docker sandbox
+    ├── G5: dep_check (no hallucinations)
+    ├── on pass → decision = PR/ISSUE, cleanup checkpoint
+    └── on fail → restore_checkpoint, mark candidate failed, try next
 ```
 
-State flows through a typed `dict` validated by `state_schema.py` at each agent boundary.
+Routing after repair: `LOW` risk success → `"PR"` → adversary agent (Phase 5); `HIGH` risk success → `"ISSUE"` → human approval; `ABSTAIN` → human abstention node.
 
 ## Stack
 
-- **LLM inference**: NVIDIA NIM (meta/llama-3.3-70b-instruct, meta/llama-3.1-8b-instruct)
+- **LLM inference**: NVIDIA NIM (Codestral-22b for witness, DeepSeek-Coder-V2 for fix, llama-3.3-70b for investigation)
 - **Static analysis**: semgrep, bandit
 - **Dependency audit**: pip-audit
 - **Code graph**: tree-sitter-python + networkx
 - **Vector retrieval**: ChromaDB
+- **Sandbox**: Docker (`python:3.11.9-slim` + pytest, network-isolated)
 - **Tracing**: LangSmith
-- **Orchestration**: LangGraph (pipeline.py)
+- **Orchestration**: LangGraph
