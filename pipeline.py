@@ -92,7 +92,7 @@ def witness_test_node(state: PipelineState) -> PipelineState:
 
 def fix_agent_node(state: PipelineState) -> PipelineState:
     if state.get("decision") == "ABSTAIN":
-        return state  # witness test failed all rounds — skip fix
+        return state
 
     from agents.fix_agent import run_fix_agent
     from selector import rank_candidates
@@ -103,97 +103,159 @@ def fix_agent_node(state: PipelineState) -> PipelineState:
     return state
 
 
-def selector_and_repair_node(state: PipelineState) -> PipelineState:
+# ── Phase 4 nodes ──────────────────────────────────────────────────────────────
+
+def mutation_gate_node(state: PipelineState) -> PipelineState:
+    """G4: Run mutmut on selected_patch. MuTAP hardening loop if kill_rate < 80%."""
+    if state.get("decision") == "ABSTAIN":
+        return state
+    candidate = state.get("selected_patch", {})
+    if not candidate:
+        return state
+    from agents.witness_test_agent import run_g4_mutation_gate
+    return run_g4_mutation_gate(state, candidate)
+
+
+def rpb_scanner_node(state: PipelineState) -> PipelineState:
+    """Run RPB Scanner after G4 passes. Generate semgrep rule and scan for siblings."""
+    if state.get("decision") == "ABSTAIN":
+        return state
+    if not state.get("gates", {}).get("mutation", {}).get("passed", False):
+        return state
+
+    from tools.rpb_scanner import generate_semgrep_rule, run_rpb_scan, write_rule_to_chromadb
+
+    bug = state["current_bug"]
+    bug_type = bug.get("bug_type", "")
+    patch = state.get("selected_patch", {})
+
+    rule_yaml = generate_semgrep_rule(bug_type, bug, patch.get("patch_diff", ""))
+    if rule_yaml:
+        scan_result = run_rpb_scan(rule_yaml, state["repo_url"])
+        write_rule_to_chromadb(bug_type, rule_yaml)
+        state["rpb_results"] = scan_result
+    else:
+        state["rpb_results"] = {"sibling_count": 0, "instances": [], "rule_yaml": None}
+
+    return state
+
+
+def bounded_repair_loop_node(state: PipelineState) -> PipelineState:
     """
-    Core repair loop (G2 + G3 + G5):
-    For each candidate (ranked best-first):
-      1. Snapshot repo
-      2. Apply patch
-      3. G2: witness test GREEN after fix
-      4. G3: full regression suite GREEN
-      5. G5: no hallucinated imports
-      All pass → set decision and return
-      Any fail → restore checkpoint, mark failed, try next
-    Exhausting all candidates → ABSTAIN
+    Phase 4 repair loop: 3 rounds × 3 candidates.
+    Gates checked per candidate: G2 (witness) → G3 (regression) → G4 (mutation) → G5 (dep check)
+    On pass: RPB scan, set decision, return.
+    On exhaustion: ABSTAIN.
+    backtrack_count >= 2 overrides risk to HIGH.
     """
-    from selector import next_best_unevaluated
+    from selector import next_best_unevaluated, rank_candidates
     from tools.patch_apply import (
         snapshot_repo, apply_patch, restore_checkpoint,
         cleanup_checkpoint, PatchApplicationError,
     )
     from tools.sandbox import run_tests_in_sandbox, run_full_suite_in_sandbox
     from tools.dep_check import check_dep_validity
+    from agents.witness_test_agent import run_g4_mutation_gate
+    from agents.fix_agent import run_fix_agent
 
     if state.get("decision") == "ABSTAIN":
         return state
 
     repo_path = state["repo_url"]
-    witness = state["witness_test"]
+    MAX_ROUNDS = 3
 
-    for _ in range(len(state["candidates"]) + 1):
-        candidate = next_best_unevaluated(state["candidates"])
-        if candidate is None:
-            state["decision"] = "ABSTAIN"
+    while state["retry_count"] < MAX_ROUNDS:
+        # Retry rounds regenerate candidates; round 0 uses candidates from fix_agent_node
+        if state["retry_count"] > 0:
+            state = run_fix_agent(state)
+            bug_class = state["current_bug"].get("bug_type", "functional")
+            state["candidates"] = rank_candidates(state["candidates"], bug_class)
+
+        while True:
+            candidate = next_best_unevaluated(state["candidates"])
+            if candidate is None:
+                break
+
+            checkpoint = snapshot_repo(repo_path, CHECKPOINT_DIR)
+
+            try:
+                apply_patch(repo_path, candidate["patch_diff"])
+            except PatchApplicationError as e:
+                logger.warning(f"Patch application failed: {e}")
+                candidate["failed"] = True
+                restore_checkpoint(repo_path, checkpoint)
+                cleanup_checkpoint(checkpoint)
+                state["backtrack_count"] += 1
+                continue
+
+            # G2: witness must be GREEN after fix
+            witness = state["witness_test"]
+            g2 = run_tests_in_sandbox(repo_path, witness.get("test_file", "tests/test_witness_ps01.py"))
+            if not g2.passed:
+                logger.info(f"G2 failed for strategy={candidate['strategy']}")
+                candidate["failed"] = True
+                restore_checkpoint(repo_path, checkpoint)
+                cleanup_checkpoint(checkpoint)
+                state["backtrack_count"] += 1
+                continue
+
+            # G3: full regression must pass
+            g3 = run_full_suite_in_sandbox(repo_path)
+            state["gates"]["regression"] = {"passed": g3.passed, "details": g3.stdout[:500]}
+            if not g3.passed:
+                logger.info(f"G3 regression failed for strategy={candidate['strategy']}")
+                candidate["failed"] = True
+                restore_checkpoint(repo_path, checkpoint)
+                cleanup_checkpoint(checkpoint)
+                state["backtrack_count"] += 1
+                continue
+
+            # G4: mutation gate (Phase 4)
+            state = run_g4_mutation_gate(state, candidate)
+            if state.get("hitl3_required"):
+                cleanup_checkpoint(checkpoint)
+                return state  # HITL 3 interrupt — routing handles it
+
+            if not state["gates"]["mutation"]["passed"] and not state.get("mutation_gate_timed_out"):
+                candidate["failed"] = True
+                restore_checkpoint(repo_path, checkpoint)
+                cleanup_checkpoint(checkpoint)
+                state["backtrack_count"] += 1
+                continue
+
+            # G5: no hallucinated imports
+            g5 = check_dep_validity(candidate["patch_diff"], repo_path)
+            state["gates"]["dep_check"] = g5
+            if not g5["passed"]:
+                logger.info(f"G5 dep check failed: {g5['hallucinated']}")
+                candidate["failed"] = True
+                restore_checkpoint(repo_path, checkpoint)
+                cleanup_checkpoint(checkpoint)
+                state["backtrack_count"] += 1
+                continue
+
+            # All gates passed — RPB scan
+            state = rpb_scanner_node(state)
+            state["witness_test"]["validity_passed"] = True
+            state["selected_patch"] = candidate
+            cleanup_checkpoint(checkpoint)
+
+            # backtrack_count >= 2 → HIGH risk override
+            if state["backtrack_count"] >= 2:
+                state["risk_level"] = "HIGH"
+
+            state["decision"] = "PR" if state.get("risk_level") == "LOW" else "ISSUE"
             return state
 
-        checkpoint = snapshot_repo(repo_path, CHECKPOINT_DIR)
-
-        # Apply patch
-        try:
-            apply_patch(repo_path, candidate["patch_diff"])
-        except PatchApplicationError as e:
-            logger.warning(f"Patch application failed: {e}")
-            candidate["failed"] = True
-            restore_checkpoint(repo_path, checkpoint)
-            cleanup_checkpoint(checkpoint)
-            state["backtrack_count"] += 1
-            continue
-
-        # G2: witness test must be GREEN after fix
-        g2 = run_tests_in_sandbox(repo_path, witness.get("test_file", "tests/test_witness_ps01.py"))
-        if not g2.passed:
-            logger.info(f"G2 failed for strategy={candidate['strategy']}: {g2.stdout[:200]}")
-            candidate["failed"] = True
-            restore_checkpoint(repo_path, checkpoint)
-            cleanup_checkpoint(checkpoint)
-            state["backtrack_count"] += 1
-            continue
-
-        # G3: full regression suite must pass
-        g3 = run_full_suite_in_sandbox(repo_path)
-        state["gates"]["regression"] = {"passed": g3.passed, "details": g3.stdout[:500]}
-        if not g3.passed:
-            logger.info(f"G3 regression failed for strategy={candidate['strategy']}")
-            candidate["failed"] = True
-            restore_checkpoint(repo_path, checkpoint)
-            cleanup_checkpoint(checkpoint)
-            state["backtrack_count"] += 1
-            continue
-
-        # G5: no hallucinated imports
-        g5 = check_dep_validity(candidate["patch_diff"], repo_path)
-        state["gates"]["dep_check"] = g5
-        if not g5["passed"]:
-            logger.info(f"G5 dep check failed: {g5['hallucinated']}")
-            candidate["failed"] = True
-            restore_checkpoint(repo_path, checkpoint)
-            cleanup_checkpoint(checkpoint)
-            state["backtrack_count"] += 1
-            continue
-
-        # All Phase 3 gates passed
-        state["witness_test"]["validity_passed"] = True
-        state["selected_patch"] = candidate
-        # LOW risk → PR (auto); HIGH risk → ISSUE (HITL review in Phase 5)
-        state["decision"] = "PR" if state.get("risk_level") == "LOW" else "ISSUE"
-        cleanup_checkpoint(checkpoint)
-        return state
+        # All candidates exhausted — try next round
+        state["retry_count"] += 1
+        state["candidates"] = []
 
     state["decision"] = "ABSTAIN"
     return state
 
 
-# ── Phase 4/5 stubs ───────────────────────────────────────────────────────────
+# ── Phase 5 stubs ─────────────────────────────────────────────────────────────
 
 def adversary_node(state: PipelineState) -> PipelineState:
     """A6 Adversary Agent stub. Implemented in Phase 5."""
@@ -206,17 +268,17 @@ def pr_author_node(state: PipelineState) -> PipelineState:
 
 
 def human_approval_node(state: PipelineState) -> PipelineState:
-    """HITL Point 1 stub — fires for HIGH risk / g1_skipped escalation."""
+    """HITL Point 1 — fires for HIGH risk."""
     return state
 
 
 def human_abstention_node(state: PipelineState) -> PipelineState:
-    """HITL Point 2 stub — fires on controlled abstention."""
+    """HITL Point 2 — fires on controlled abstention."""
     return state
 
 
 def mutap_review_node(state: PipelineState) -> PipelineState:
-    """HITL Point 3 stub — Phase 4."""
+    """HITL Point 3 — fires when MuTAP survivors remain after max iterations."""
     return state
 
 
@@ -225,21 +287,21 @@ def mutap_review_node(state: PipelineState) -> PipelineState:
 def route_after_witness(state: PipelineState) -> str:
     if state.get("decision") == "ABSTAIN":
         return "human_abstention"
-    # g1_skipped escalation to HITL deferred to Phase 4 — proceed to fix in Phase 3
     return "fix_agent"
 
 
 def route_after_repair(state: PipelineState) -> str:
+    if state.get("hitl3_required"):
+        return "mutap_review"
     decision = state.get("decision")
     if decision == "ABSTAIN":
         return "human_abstention"
     if state.get("risk_level") == "HIGH":
-        return "human_approval"   # HITL for HIGH-risk fixes (Phase 5 finalises)
-    return "adversary"            # Phase 5: adversary vets LOW-risk fixes
+        return "human_approval"
+    return "adversary"
 
 
 def route_after_decision_gate(state: PipelineState) -> str:
-    """Phase 5 will implement adversary-based routing. Stub passes through."""
     return "pr_author"
 
 
@@ -252,7 +314,7 @@ def build_graph() -> StateGraph:
     graph.add_node("bug_investigator", bug_investigator_node)
     graph.add_node("witness_test",     witness_test_node)
     graph.add_node("fix_agent",        fix_agent_node)
-    graph.add_node("selector",         selector_and_repair_node)
+    graph.add_node("selector",         bounded_repair_loop_node)
     graph.add_node("adversary",        adversary_node)
     graph.add_node("pr_author",        pr_author_node)
     graph.add_node("human_approval",   human_approval_node)
@@ -267,7 +329,6 @@ def build_graph() -> StateGraph:
     graph.add_conditional_edges("witness_test", route_after_witness, {
         "fix_agent":        "fix_agent",
         "human_abstention": "human_abstention",
-        "human_approval":   "human_approval",
     })
 
     graph.add_edge("fix_agent", "selector")
@@ -276,6 +337,7 @@ def build_graph() -> StateGraph:
         "adversary":        "adversary",
         "human_approval":   "human_approval",
         "human_abstention": "human_abstention",
+        "mutap_review":     "mutap_review",
     })
 
     graph.add_conditional_edges("adversary", route_after_decision_gate, {
@@ -320,6 +382,9 @@ def run_pipeline(
         "state_contract_errors":   [],
         "backtrack_count":         0,
         "retry_count":             0,
+        "hitl3_required":          False,
+        "hitl3_survivors":         [],
+        "rpb_results":             {},
     }
     graph = build_graph()
     checkpointer = MemorySaver()

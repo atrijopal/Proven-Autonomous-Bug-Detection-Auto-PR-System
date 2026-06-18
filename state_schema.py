@@ -26,6 +26,9 @@ class PipelineState(TypedDict):
     state_contract_errors:   list
     backtrack_count:         int
     retry_count:             int
+    hitl3_required:          bool
+    hitl3_survivors:         list
+    rpb_results:             dict
 
 
 NODE_PRECONDITIONS: dict[str, list[str]] = {

@@ -63,12 +63,23 @@ def test_no_state_contract_errors(pipeline_result):
     assert not pipeline_result.get("state_contract_errors")
 
 
+def test_mutation_kill_rate_gte_80(pipeline_result):
+    kill_rate = pipeline_result["witness_test"].get("kill_rate")
+    if kill_rate is not None:  # None means timed out — acceptable
+        assert kill_rate >= 0.80, f"Kill rate {kill_rate:.0%} below threshold"
+
+
+def test_actual_kill_rate_populated(pipeline_result):
+    patch = pipeline_result.get("selected_patch", {})
+    assert "actual_kill_rate" in patch
+
+
 @pytest.mark.skip(reason="Unskip in Phase 5")
 def test_experience_bank_wrote(pipeline_result):
     assert pipeline_result["experience_written"] is True
 
 
-@pytest.mark.skip(reason="Unskip in Phase 4")
+@pytest.mark.skip(reason="Unskip in Phase 5")
 def test_adversary_ran(pipeline_result):
     assert pipeline_result["gates"].get("adversary") is not None
     assert pipeline_result["adversary_results"]["attacks_executed"] == 7

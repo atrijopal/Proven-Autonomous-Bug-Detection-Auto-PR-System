@@ -1,4 +1,5 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from llm_cache import cached_complete
@@ -21,19 +22,45 @@ def run_fix_agent(state: dict) -> dict:
     witness = state["witness_test"]
     experiences = state.get("retrieved_experiences", [])
     repo_path = state["repo_url"]
-    buggy_code = _extract_snippet(repo_path, bug.get("bug_file", bug.get("file", "")), bug.get("bug_line", bug.get("line", 1)))
+    buggy_code = _extract_snippet(
+        repo_path,
+        bug.get("bug_file", bug.get("file", "")),
+        bug.get("bug_line", bug.get("line", 1)),
+    )
 
     candidates = []
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = {
+            executor.submit(
+                _generate_candidate, strategy, bug, buggy_code, witness, experiences, repo_path
+            ): strategy
+            for strategy in STRATEGIES
+        }
+        results = {}
+        for future in as_completed(futures):
+            strategy = futures[future]
+            try:
+                results[strategy] = future.result()
+            except Exception as e:
+                logger.warning(f"Strategy {strategy} generation failed: {e}")
+                results[strategy] = {
+                    "strategy": strategy, "patch_diff": "",
+                    "estimated_kill_rate": 0.0, "test_alignment": 0.0,
+                    "blast_radius_norm": 1.0, "dep_validity": 0.0,
+                    "failed": True, "value_score": None, "actual_kill_rate": None,
+                }
+
     for strategy in STRATEGIES:
-        candidate = _generate_candidate(strategy, bug, buggy_code, witness, experiences, repo_path)
-        candidates.append(candidate)
+        candidates.append(results[strategy])
 
     state["candidates"] = candidates
     return state
 
 
-def _generate_candidate(strategy: str, bug: dict, buggy_code: str,
-                         witness: dict, experiences: list, repo_path: str) -> dict:
+def _generate_candidate(
+    strategy: str, bug: dict, buggy_code: str,
+    witness: dict, experiences: list, repo_path: str,
+) -> dict:
     role = get_prompt("fix_agent")
     bug_file = bug.get("bug_file", bug.get("file", ""))
     prompt = f"""Strategy: {strategy}
@@ -82,14 +109,11 @@ Return JSON:
         "strategy": strategy, "patch_diff": "", "failed": True,
     }
 
-    # Canonical field names (Architecture v1.2 Change 3)
     c["strategy"] = strategy
-    # Normalise kill_rate → estimated_kill_rate if LLM used the wrong name
     if "kill_rate" in c and "estimated_kill_rate" not in c:
         c["estimated_kill_rate"] = c.pop("kill_rate")
     elif "estimated_kill_rate" not in c:
         c["estimated_kill_rate"] = 0.5
-    # Remove any stray kill_rate key
     c.pop("kill_rate", None)
 
     c.setdefault("test_alignment", 0.5)
@@ -97,9 +121,8 @@ Return JSON:
     c.setdefault("dep_validity", 1.0)
     c.setdefault("failed", False)
     c["value_score"] = None
-    c["actual_kill_rate"] = None  # filled in Phase 4 after mutmut
+    c["actual_kill_rate"] = None
 
-    # G5 static dep check at generation time
     if c.get("patch_diff"):
         dep_result = check_dep_validity(c["patch_diff"], repo_path)
         c["dep_validity"] = 1.0 if dep_result["passed"] else 0.0

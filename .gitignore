@@ -18,6 +18,10 @@ build/
 htmlcov/
 node_modules/
 .DS_Store
+# Phase 4 artifacts
+.mutmut_cache.json
+.mutmut/
+.ps01_rpb_rule.yaml
 # Phase 3 artifacts
 tests/test_witness_ps01.py
 demo/buggy_bank_api/tests/test_witness_ps01.py
